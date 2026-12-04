@@ -270,7 +270,10 @@ HRESULT STDMETHODCALLTYPE D3D9Interface::GetDeviceCaps(
                      D3DPSHADECAPS_ALPHAGOURAUDBLEND | D3DPSHADECAPS_FOGGOURAUD;
 
   // -- Texture caps (no cube maps, no volume textures — CheckDeviceFormat rejects both) --
-  pCaps->TextureCaps = D3DPTEXTURECAPS_ALPHA | D3DPTEXTURECAPS_MIPMAP | D3DPTEXTURECAPS_POW2 |
+  // No D3DPTEXTURECAPS_POW2: Metal has unrestricted non-power-of-2 textures (incl. mips and wrap). With POW2,
+  // RenderWare rounded screen-sized camera rasters to powers of 2 and mods copying the screen with screen-sized
+  // rects (GTA SA V HUD weapon wheel: 1440x932 into 1024x512) tinted a 1024x512 block of the screen.
+  pCaps->TextureCaps = D3DPTEXTURECAPS_ALPHA | D3DPTEXTURECAPS_MIPMAP |
                        D3DPTEXTURECAPS_PROJECTED | D3DPTEXTURECAPS_PERSPECTIVE;
 
   // -- Texture filter caps (min/mag/mip all mapped in ConvertD3D9SamplerState) --
