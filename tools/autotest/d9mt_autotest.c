@@ -46,8 +46,9 @@ static struct {
   float route[32][2]; // drive mode waypoints (x,y); z follows the ground (CWorld::FindGroundZForCoord)
   float time_rate;    // game minutes per frame (time sweep), 0 = off
   int weather_cycle;  // frames per weather (cycles weather types 0..19), 0 = off
+  int hold_vk, hold_from, hold_to; // hold_key=<vk>,<from>,<to>: key down during scene frames [from,to)
   float spin;         // degrees per frame: turn CJ and keep the camera behind him (camera sweep)
-} cfg = {0, -1, -1, -1, 1, 120, 0, 0, 1, -1, 0, 0, 0, 0, 0, -1, 0, 0, {{0}}, 0, 0, 0};
+} cfg = {0, -1, -1, -1, 1, 120, 0, 0, 1, -1, 0, 0, 0, 0, 0, -1, 0, 0, {{0}}, 0, 0, 0, 0, 0, 0};
 
 static void logf_(const char *fmt, ...) {
   if (!g_log) return;
@@ -79,6 +80,7 @@ static void load_scenario(const char *path) {
     else if (!strcmp(k, "settle")) cfg.settle = atoi(v);
     else if (!strcmp(k, "cam_behind")) cfg.cam_behind = atoi(v);
     else if (!strcmp(k, "spin")) cfg.spin = (float)atof(v);
+    else if (!strcmp(k, "hold_key")) sscanf(v, "%d,%d,%d", &cfg.hold_vk, &cfg.hold_from, &cfg.hold_to);
     else if (!strcmp(k, "time_rate")) cfg.time_rate = (float)atof(v);
     else if (!strcmp(k, "weather_cycle")) cfg.weather_cycle = atoi(v);
     else if (!strcmp(k, "pos")) cfg.has_pos = sscanf(v, "%f,%f,%f", &cfg.x, &cfg.y, &cfg.z) == 3;
@@ -380,6 +382,12 @@ static void tick(void) {
     frame_timing(++g_scene_frames);
     maybe_start_sampler(g_scene_frames);
     if (cfg.speed > 0) { void *ped = ((FindPlayerPed_t)0x56E210)(-1); if (ped) drive(ped); }
+    if (cfg.hold_vk) {
+      if (g_scene_frames == cfg.hold_from) { keybd_event((BYTE)cfg.hold_vk, 0, 0, 0); logf_("frame %d key %d down", g_scene_frames, cfg.hold_vk); }
+      else if (g_scene_frames > cfg.hold_from && g_scene_frames < cfg.hold_to && g_scene_frames % 10 == 0)
+        keybd_event((BYTE)cfg.hold_vk, 0, 0, 0); // autorepeat, like a held key
+      else if (g_scene_frames == cfg.hold_to) { keybd_event((BYTE)cfg.hold_vk, 0, KEYEVENTF_KEYUP, 0); logf_("frame %d key %d up", g_scene_frames, cfg.hold_vk); }
+    }
     if (cfg.time_rate > 0) {
       int start = (cfg.hour >= 0 ? cfg.hour : 12) * 60 + (cfg.minute > 0 ? cfg.minute : 0);
       int t = (start + (int)(cfg.time_rate * (float)g_scene_frames)) % 1440;
