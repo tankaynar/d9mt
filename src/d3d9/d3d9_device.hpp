@@ -399,6 +399,10 @@ private:
 
   // Current render target (defaults to backbuffer)
   Com<D3D9Surface> current_rt_surface_;
+  // The surface the app actually bound (a D3D9Surface or a D3D9TextureSurface from GetSurfaceLevel).
+  // GetRenderTarget must return it: mods save/restore the RT around their own passes, and returning the
+  // backbuffer for a texture RT redirected the rest of RenderWare's texture pass onto the screen.
+  Com<IDirect3DSurface9> current_rt_iface_;
   Rc<Texture> current_rt_;
   TextureViewKey current_rt_view_ = 0;
   WMTPixelFormat current_rt_format_ = WMTPixelFormatBGRA8Unorm;
@@ -429,6 +433,11 @@ private:
 
   // Depth/stencil surface (GPU-backed, set via SetDepthStencilSurface or auto-created)
   Com<D3D9Surface> depth_stencil_surface_;
+  // The automatic depth/stencil surface is owned by the device, like the backbuffer: it must outlive
+  // being unbound. RenderWare keeps the raw pointer from GetDepthStencilSurface (after Release) and
+  // binds it again later; without this reference the surface was freed as soon as a mod bound another one.
+  Com<D3D9Surface> auto_depth_surface_;
+  Com<IDirect3DSurface9> depth_stencil_iface_; // bound depth surface as the app passed it
 
   // PSO cache (keyed by VS/PS function handles + vertex declaration + blend state + depth format)
   struct PSOKey {

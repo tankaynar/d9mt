@@ -130,6 +130,7 @@ D3D9Device::D3D9Device(IDirect3D9 *pD3D9, HWND hFocusWindow, D3DPRESENT_PARAMETE
 
   // Initialize current render target to backbuffer
   current_rt_surface_ = backbuffer_surface_;
+  current_rt_iface_ = backbuffer_surface_.ptr();
   current_rt_ = backbuffer_;
   current_rt_view_ = backbuffer_view_;
   current_rt_format_ = WMTPixelFormatBGRA8Unorm;
@@ -142,6 +143,7 @@ D3D9Device::D3D9Device(IDirect3D9 *pD3D9, HWND hFocusWindow, D3DPRESENT_PARAMETE
         present_params_.AutoDepthStencilFormat,
         D3DMULTISAMPLE_NONE, 0, TRUE, &depthSurf, nullptr);
     if (depthSurf) {
+      auto_depth_surface_ = static_cast<D3D9Surface *>(depthSurf);
       SetDepthStencilSurface(depthSurf);
       depthSurf->Release();
     }
@@ -593,15 +595,18 @@ HRESULT STDMETHODCALLTYPE D3D9Device::Reset(D3DPRESENT_PARAMETERS *pPresentation
         present_params_.BackBufferWidth, present_params_.BackBufferHeight,
         present_params_.AutoDepthStencilFormat,
         D3DMULTISAMPLE_NONE, 0, TRUE, &depthSurf, nullptr);
+    auto_depth_surface_ = static_cast<D3D9Surface *>(depthSurf);
     SetDepthStencilSurface(depthSurf);
     if (depthSurf)
       depthSurf->Release();
   } else {
+    auto_depth_surface_ = nullptr;
     SetDepthStencilSurface(nullptr);
   }
 
   // Reset current RT to new backbuffer
   current_rt_surface_ = backbuffer_surface_;
+  current_rt_iface_ = backbuffer_surface_.ptr();
   current_rt_ = backbuffer_;
   current_rt_view_ = backbuffer_view_;
   current_rt_format_ = WMTPixelFormatBGRA8Unorm;
@@ -702,6 +707,7 @@ HRESULT STDMETHODCALLTYPE D3D9Device::SetRenderTarget(DWORD RenderTargetIndex, I
     rtFormat = surf->mtlFormat();
     current_rt_surface_ = surf;
   }
+  current_rt_iface_ = pRenderTarget;
 
   current_rt_ = rtTex;
   current_rt_view_ = rtView;
@@ -723,10 +729,9 @@ HRESULT STDMETHODCALLTYPE D3D9Device::SetRenderTarget(DWORD RenderTargetIndex, I
 HRESULT STDMETHODCALLTYPE D3D9Device::GetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 **ppRenderTarget) { D9MT_TRACE();
   if (RenderTargetIndex != 0 || !ppRenderTarget)
     return D9MT_FAIL(D3DERR_INVALIDCALL);
-  if (current_rt_surface_) {
-    *ppRenderTarget = ref(current_rt_surface_.ptr());
+  if (current_rt_iface_) {
+    *ppRenderTarget = ref(current_rt_iface_.ptr());
   } else {
-    // Fallback to backbuffer when using texture surface RT
     *ppRenderTarget = ref(backbuffer_surface_.ptr());
   }
   return S_OK;
@@ -1163,7 +1168,9 @@ HRESULT STDMETHODCALLTYPE D3D9Device::CreateTexture(
     viewKey = texture->createView(viewDesc);
   }
 
-  *ppTexture = ref(new D3D9Texture2D(this, Width, Height, Levels, Format, std::move(texture), viewKey));
+  auto *tex2d = new D3D9Texture2D(this, Width, Height, Levels, Format, std::move(texture), viewKey);
+  tex2d->setUsagePool(Usage, Pool);
+  *ppTexture = ref(tex2d);
   return S_OK;
 }
 
@@ -1212,17 +1219,47 @@ HRESULT STDMETHODCALLTYPE D3D9Device::GetSamplerState(DWORD Sampler, D3DSAMPLERS
 HRESULT STDMETHODCALLTYPE D3D9Device::SetDepthStencilSurface(IDirect3DSurface9 *pNewZStencil) { D9MT_TRACE();
   FlushDrawBatch();
   if (pNewZStencil) {
+    // A surface from IDirect3DTexture9::GetSurfaceLevel is a D3D9TextureSurface, not a D3D9Surface:
+    // casting it to D3D9Surface reads texture_ from the wrong offset (crash in Texture::incRef).
+    IDirect3DTexture9 *containerTex = nullptr;
+    bool isTexSurface = SUCCEEDED(pNewZStencil->GetContainer(__uuidof(IDirect3DTexture9), (void **)&containerTex));
+    if (containerTex) containerTex->Release();
+    if (isTexSurface) {
+      auto *texSurf = static_cast<D3D9TextureSurface *>(pNewZStencil);
+      D3DSURFACE_DESC desc = {};
+      texSurf->GetDesc(&desc);
+      static unsigned n = 0;
+      if (n++ < 16)
+        Logger::warn(str::format("D3D9: SetDepthStencilSurface with a texture surface ", desc.Width, "x", desc.Height,
+                                 " fmt=", (uint32_t)desc.Format, " usage=", (uint32_t)desc.Usage));
+      // Only a texture with a real depth pixel format can be a Metal depth attachment.
+      auto fmt = texSurf->mtlFormat();
+      bool isDepth = fmt == WMTPixelFormatDepth16Unorm || fmt == WMTPixelFormatDepth32Float ||
+                     fmt == WMTPixelFormatDepth32Float_Stencil8;
+      if (!isDepth)
+        return D9MT_FAIL(D3DERR_INVALIDCALL);
+      depth_stencil_ = texSurf->texture();
+      depth_stencil_view_ = texSurf->viewKey();
+      depth_stencil_surface_ = nullptr;
+      depth_stencil_format_ = fmt;
+      depth_stencil_iface_ = pNewZStencil;
+      pso_dirty_ = true;
+      dsso_dirty_ = true;
+      return S_OK;
+    }
     auto *surf = static_cast<D3D9Surface *>(pNewZStencil);
     depth_stencil_ = surf->texture();
     depth_stencil_view_ = surf->viewKey();
     depth_stencil_surface_ = surf;
     depth_stencil_format_ = surf->mtlFormat();
+    depth_stencil_iface_ = pNewZStencil;
     Logger::info(str::format("SetDepthStencilSurface: tex=", (void *)depth_stencil_.ptr(), " fmt=", (uint32_t)depth_stencil_format_));
   } else {
     depth_stencil_ = nullptr;
     depth_stencil_view_ = 0;
     depth_stencil_surface_ = nullptr;
     depth_stencil_format_ = WMTPixelFormatInvalid;
+    depth_stencil_iface_ = nullptr;
   }
   pso_dirty_ = true;
   dsso_dirty_ = true;
@@ -1231,8 +1268,8 @@ HRESULT STDMETHODCALLTYPE D3D9Device::SetDepthStencilSurface(IDirect3DSurface9 *
 
 HRESULT STDMETHODCALLTYPE D3D9Device::GetDepthStencilSurface(IDirect3DSurface9 **ppZStencilSurface) { D9MT_TRACE();
   if (!ppZStencilSurface) return D9MT_FAIL(D3DERR_INVALIDCALL);
-  if (!depth_stencil_surface_) return D9MT_FAIL(D3DERR_NOTFOUND);
-  *ppZStencilSurface = ref(depth_stencil_surface_.ptr());
+  if (!depth_stencil_iface_) return D9MT_FAIL(D3DERR_NOTFOUND);
+  *ppZStencilSurface = ref(depth_stencil_iface_.ptr());
   return S_OK;
 }
 

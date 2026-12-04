@@ -53,6 +53,7 @@ public:
   }
 
   ~D3D9Texture2D() {
+    destroySurfaces();
     for (auto &mip : mips_) {
       if (mip.data) std::free(mip.data);
     }
@@ -92,8 +93,8 @@ public:
     if (Level >= levelCount_ || !pDesc) return D9MT_FAIL(D3DERR_INVALIDCALL);
     pDesc->Format = format_;
     pDesc->Type = D3DRTYPE_SURFACE;
-    pDesc->Usage = 0;
-    pDesc->Pool = D3DPOOL_MANAGED;
+    pDesc->Usage = usage_;
+    pDesc->Pool = pool_;
     pDesc->MultiSampleType = D3DMULTISAMPLE_NONE;
     pDesc->MultiSampleQuality = 0;
     pDesc->Width = mips_[Level].width;
@@ -152,6 +153,10 @@ public:
   UINT width() const { return width_; }
   UINT height() const { return height_; }
   D3DFORMAT format() const { return format_; }
+  // Creation usage/pool, reported by GetLevelDesc. RenderWare checks desc.Usage & D3DUSAGE_RENDERTARGET on a camera
+  // texture's surface: without it, it renders into the backbuffer and copies out (GTA SA + V HUD: the radar pass
+  // after the scene blacked out the left 1024 px of the screen).
+  void setUsagePool(DWORD usage, D3DPOOL pool) { usage_ = usage; pool_ = pool; }
   UINT levelCount() const { return levelCount_; }
 
   bool isAnyDirty() const {
@@ -296,6 +301,12 @@ private:
   D3DFORMAT format_;
   UINT levelCount_;
   std::vector<MipLevel> mips_;
+  DWORD usage_ = 0;
+  D3DPOOL pool_ = D3DPOOL_MANAGED;
+  // One surface object per level, like D3D9 (apps compare surface pointers). Owned by the texture; their
+  // AddRef/Release forward to it.
+  std::vector<D3D9TextureSurface *> surfaces_;
+  void destroySurfaces();
 
   Rc<Texture> texture_;
   TextureViewKey viewKey_;
@@ -305,12 +316,11 @@ private:
 class D3D9TextureSurface final : public ComObjectClamp<IDirect3DSurface9> {
 public:
   D3D9TextureSurface(D3D9Texture2D *parent, UINT level)
-      : parent_(parent), level_(level) {
-    parent_->AddRef();
-  }
-  ~D3D9TextureSurface() {
-    if (parent_) parent_->Release();
-  }
+      : parent_(parent), level_(level) {}
+
+  // A texture's surfaces share its reference count (D3D9 semantics): the surface lives as long as the texture.
+  ULONG STDMETHODCALLTYPE AddRef() final { return parent_->AddRef(); }
+  ULONG STDMETHODCALLTYPE Release() final { return parent_->Release(); }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObj) final { D9MT_TRACE();
     if (!ppvObj) return D9MT_FAIL(E_POINTER);
@@ -366,8 +376,15 @@ private:
 // Deferred implementation — needs D3D9TextureSurface to be complete
 inline HRESULT STDMETHODCALLTYPE D3D9Texture2D::GetSurfaceLevel(UINT Level, IDirect3DSurface9 **ppSurfaceLevel) { D9MT_TRACE();
   if (Level >= levelCount_ || !ppSurfaceLevel) return D9MT_FAIL(D3DERR_INVALIDCALL);
-  *ppSurfaceLevel = ref(new D3D9TextureSurface(this, Level));
+  if (surfaces_.size() < levelCount_) surfaces_.resize(levelCount_, nullptr);
+  if (!surfaces_[Level]) surfaces_[Level] = new D3D9TextureSurface(this, Level);
+  *ppSurfaceLevel = ref(surfaces_[Level]);
   return S_OK;
+}
+
+inline void D3D9Texture2D::destroySurfaces() {
+  for (auto *surf : surfaces_) delete surf;
+  surfaces_.clear();
 }
 
 } // namespace dxmt
