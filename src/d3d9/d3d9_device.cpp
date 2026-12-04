@@ -1923,6 +1923,8 @@ obj_handle_t D3D9Device::CreatePSO() {
   // Fast path: reuse cached PSO if no relevant state changed
   if (!pso_dirty_ && cached_pso_)
     return cached_pso_;
+  ::d9mt_trace::prof::Timer prof_pso_timer_(::d9mt_trace::prof::g_pso_ticks);
+  ::d9mt_trace::prof::g_pso_slow++;
 
 
   // Lazy-evaluated FF key builders (avoid redundant BuildFFVSKey/BuildFFPSKey calls)
@@ -2183,6 +2185,7 @@ obj_handle_t D3D9Device::CreatePSO() {
   dxmt_device_->queue().CurrentFrameStatistics().d3d9_pso_miss_count++;
 #endif
   pso_cache_.emplace(key, pso);
+  ::d9mt_trace::prof::g_pso_new++;
   cached_pso_ = pso.handle;
   pso_dirty_ = false;
   return pso.handle;
@@ -3814,7 +3817,15 @@ void D3D9Device::AutoTestPresent() {
   static const uint64_t exit_at = [] { const char *v = getenv("D9MT_AUTO_EXIT_AT"); return v ? strtoull(v, nullptr, 10) : 0ull; }();
   static const uint64_t trace_at = [] { const char *v = getenv("D9MT_AUTO_TRACE_AT"); return v ? strtoull(v, nullptr, 10) : 0ull; }();
   static const bool wait_mark = [] { const char *v = getenv("D9MT_AUTO_WAIT_MARK"); return v && *v == '1'; }();
-  if (!shot_at && !fps_from && !exit_at && !trace_at) return;
+  // D9MT_AUTO_FLASHSCAN=<from>,<to>: read back every present in [from,to], compare a 1/8 thumbnail with the previous
+  // frame; on a jump (mean abs diff > threshold) write both full frames to d9mt_auto\flash_<n>_{a,b}.bmp (max 8).
+  // Log line per frame in d9mt_auto\flashscan.txt (n diff). Slow (waits for the GPU every frame): test use only.
+  static const std::pair<uint64_t, uint64_t> scan = [] {
+    const char *v = getenv("D9MT_AUTO_FLASHSCAN"); unsigned long long a = 0, b = 0;
+    if (v) sscanf(v, "%llu,%llu", &a, &b);
+    return std::pair<uint64_t, uint64_t>(a, b);
+  }();
+  if (!shot_at && !fps_from && !exit_at && !trace_at && !scan.first) return;
   if (wait_mark && !g_autotest_marked) return;
   static uint64_t n = 0;
   static LARGE_INTEGER freq = {}, last = {};
@@ -3834,6 +3845,87 @@ void D3D9Device::AutoTestPresent() {
     g_rt_trace_rts.clear();
     g_rt_trace_frames = 2;
     fprintf(stderr, "d9mt RT trace: ==== start (autotest)\n");
+  }
+  auto readback = [&](std::vector<uint8_t> &out) -> bool {
+    FlushDrawBatch();
+    UINT w = backbuffer_->width(), h = backbuffer_->height(), bpr = w * 4, total = bpr * h;
+    UINT aligned = (total + 0xFFF) & ~0xFFFu;
+    void *mem = wsi::aligned_malloc(aligned, DXMT_PAGE_SIZE);
+    if (!mem) return false;
+    WMTBufferInfo bi = {};
+    bi.length = aligned;
+    bi.options = WMTResourceStorageModeShared;
+    bi.memory.set(mem);
+    auto buf = dxmt_device_->device().newBuffer(bi);
+    auto &queue = dxmt_device_->queue();
+    queue.CurrentChunk()->emitcc([src = backbuffer_, bh = buf.handle, w, h, bpr, total](ArgumentEncodingContext &ctx) mutable {
+      ctx.startBlitPass();
+      auto sh = ctx.access(src, 0u, 0u, DXMT_ENCODER_RESOURCE_ACESS_READ);
+      auto &b = ctx.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
+      b.type = WMTBlitCommandCopyFromTextureToBuffer;
+      b.src = sh; b.slice = 0; b.level = 0; b.origin = {0, 0, 0}; b.size = {w, h, 1};
+      b.dst = bh; b.offset = 0; b.bytes_per_row = bpr; b.bytes_per_image = total;
+      ctx.endPass();
+    });
+    queue.CommitCurrentChunk();
+    queue.WaitForIdle();
+    out.assign((uint8_t *)mem, (uint8_t *)mem + total);
+    wsi::aligned_free(mem);
+    return true;
+  };
+  auto writeBmp = [&](const char *path, const std::vector<uint8_t> &px) {
+    UINT w = backbuffer_->width(), h = backbuffer_->height(), bpr = w * 4;
+    if (FILE *f = fopen(path, "wb")) {
+      UINT row = (w * 3 + 3) & ~3u, img = row * h;
+      uint8_t hdr[54] = {'B', 'M'};
+      auto put32 = [&](int o, uint32_t v) { memcpy(hdr + o, &v, 4); };
+      put32(2, 54 + img); put32(10, 54); put32(14, 40); put32(18, w); put32(22, (uint32_t)-(int32_t)h);
+      hdr[26] = 1; hdr[28] = 24; put32(34, img);
+      fwrite(hdr, 1, 54, f);
+      std::vector<uint8_t> line(row, 0);
+      for (UINT y = 0; y < h; y++) {
+        const uint8_t *s = px.data() + (size_t)y * bpr;
+        for (UINT x = 0; x < w; x++) { line[x * 3] = s[x * 4]; line[x * 3 + 1] = s[x * 4 + 1]; line[x * 3 + 2] = s[x * 4 + 2]; }
+        fwrite(line.data(), 1, row, f);
+      }
+      fclose(f);
+    }
+  };
+  if (scan.first && n >= scan.first && n <= scan.second && backbuffer_) {
+    // One-frame flash detector that works with a moving camera: frame B (previous) is a flash when it differs from
+    // both neighbours A and C much more than A differs from C. Writes A/B/C as BMPs (max 8 events).
+    static std::vector<uint8_t> fa, fb, fc;
+    static unsigned dumps = 0;
+    static FILE *logf = nullptr;
+    if (!logf) { CreateDirectoryA("d9mt_auto", nullptr); logf = fopen("d9mt_auto\\flashscan.txt", "w"); }
+    if (readback(fc)) {
+      UINT w = backbuffer_->width(), h = backbuffer_->height();
+      auto dist = [&](const std::vector<uint8_t> &p, const std::vector<uint8_t> &q) {
+        if (p.size() != q.size() || p.empty()) return -1.0;
+        double d = 0; unsigned cnt = 0;
+        for (UINT y = 0; y < h; y += 8)
+          for (UINT x = 0; x < w; x += 8) {
+            size_t o = ((size_t)y * w + x) * 4;
+            d += abs((int)p[o] - q[o]) + abs((int)p[o + 1] - q[o + 1]) + abs((int)p[o + 2] - q[o + 2]);
+            cnt += 3;
+          }
+        return d / cnt;
+      };
+      double dab = dist(fa, fb), dbc = dist(fb, fc), dac = dist(fa, fc);
+      if (dab >= 0 && dbc >= 0 && dac >= 0) {
+        double m = std::min(dab, dbc);
+        if (logf) { fprintf(logf, "%llu %.2f %.2f %.2f\n", (unsigned long long)(n - 1), dab, dbc, dac); fflush(logf); }
+        static const double thr = [] { const char *v = getenv("D9MT_AUTO_FLASH_THR"); return v ? atof(v) : 6.0; }();
+        if (m > thr && m > 2.5 * dac && dumps < 8) {
+          char path[64];
+          snprintf(path, sizeof path, "d9mt_auto\\flash_%llu_a.bmp", (unsigned long long)(n - 1)); writeBmp(path, fa);
+          snprintf(path, sizeof path, "d9mt_auto\\flash_%llu_b.bmp", (unsigned long long)(n - 1)); writeBmp(path, fb);
+          snprintf(path, sizeof path, "d9mt_auto\\flash_%llu_c.bmp", (unsigned long long)(n - 1)); writeBmp(path, fc);
+          dumps++;
+        }
+      }
+      fa.swap(fb); fb.swap(fc);
+    }
   }
   if (shot_at && n == shot_at && backbuffer_) {
     FlushDrawBatch();
@@ -3946,10 +4038,61 @@ void STDMETHODCALLTYPE D3D9Device::GetGammaRamp(UINT iSwapChain, D3DGAMMARAMP *p
   *pRamp = d3d_gamma_ramp_;
 }
 
+// D9MT_PROF report (see d3d9_trace.hpp). Called at the start of Present: the frame interval runs from the previous
+// Present's start to this one, so it includes the previous Present body (latency wait) and everything in between.
+static void ProfPresent() {
+  namespace P = ::d9mt_trace::prof;
+  if (!P::g_on) return;
+  static uint64_t last_tsc = 0;
+  static LARGE_INTEGER last_qpc = {}, freq = {};
+  static double tick_per_ms = 0; // rdtsc rate, calibrated against QPC (Rosetta's rdtsc is not the CPU clock)
+  static uint64_t cal_tsc = 0; static LARGE_INTEGER cal_qpc = {};
+  static unsigned sec_frames = 0, sec_spikes = 0; static double sec_ms = 0, sec_api = 0, sec_worst = 0, sec_pso = 0;
+  static unsigned sec_pso_new = 0;
+  uint64_t tsc = P::now();
+  LARGE_INTEGER qpc; QueryPerformanceCounter(&qpc);
+  if (!freq.QuadPart) { QueryPerformanceFrequency(&freq); cal_tsc = tsc; cal_qpc = qpc; }
+  double cal_ms = (double)(qpc.QuadPart - cal_qpc.QuadPart) * 1000.0 / (double)freq.QuadPart;
+  if (cal_ms > 200) tick_per_ms = (double)(tsc - cal_tsc) / cal_ms;
+  auto reset = [] {
+    unsigned n = std::min(::d9mt_trace::g_used.load(), 256u);
+    for (unsigned i = 0; i < n; i++) { P::g_ticks[i] = 0; P::g_calls[i] = 0; }
+    P::g_api_ticks = 0; P::g_pso_ticks = 0; P::g_pso_slow = 0; P::g_pso_new = 0;
+  };
+  if (!last_tsc || tick_per_ms <= 0) { last_tsc = tsc; last_qpc = qpc; reset(); return; }
+  double frame_ms = (double)(qpc.QuadPart - last_qpc.QuadPart) * 1000.0 / (double)freq.QuadPart;
+  double api_ms = P::g_api_ticks / tick_per_ms, pso_ms = P::g_pso_ticks / tick_per_ms;
+  sec_frames++; sec_ms += frame_ms; sec_api += api_ms; sec_pso += pso_ms; sec_pso_new += P::g_pso_new;
+  sec_worst = std::max(sec_worst, frame_ms);
+  if (frame_ms > P::g_threshold_ms) {
+    sec_spikes++;
+    unsigned n = std::min(::d9mt_trace::g_used.load(), 256u);
+    std::vector<unsigned> idx;
+    for (unsigned i = 0; i < n; i++) if (P::g_calls[i]) idx.push_back(i);
+    std::sort(idx.begin(), idx.end(), [](unsigned a, unsigned b) { return P::g_ticks[a] > P::g_ticks[b]; });
+    char buf[1024];
+    int o = snprintf(buf, sizeof buf, "d9mt prof SPIKE: frame=%.1fms d3d9=%.1fms game=%.1fms pso=%.1fms(slow=%u new=%u) |",
+                     frame_ms, api_ms, frame_ms - api_ms, pso_ms, P::g_pso_slow, P::g_pso_new);
+    for (unsigned k = 0; k < idx.size() && k < 8 && o < (int)sizeof buf - 64; k++)
+      o += snprintf(buf + o, sizeof buf - o, " %s=%.2fms/%u", ::d9mt_trace::g_slots[idx[k]].name,
+                    P::g_ticks[idx[k]] / tick_per_ms, P::g_calls[idx[k]]);
+    fprintf(stderr, "%s\n", buf);
+  }
+  if (sec_ms >= 1000) {
+    fprintf(stderr, "d9mt prof: %.1f fps avg_frame=%.1fms d3d9=%.1fms game=%.1fms pso=%.2fms new_pso=%u worst=%.1fms spikes=%u\n",
+            sec_frames * 1000.0 / sec_ms, sec_ms / sec_frames, sec_api / sec_frames, (sec_ms - sec_api) / sec_frames,
+            sec_pso / sec_frames, sec_pso_new, sec_worst, sec_spikes);
+    sec_frames = sec_spikes = sec_pso_new = 0; sec_ms = sec_api = sec_worst = sec_pso = 0;
+  }
+  last_tsc = tsc; last_qpc = qpc;
+  reset();
+}
+
 HRESULT STDMETHODCALLTYPE D3D9Device::Present(
     const RECT *pSourceRect, const RECT *pDestRect, HWND hDestWindowOverride, const RGNDATA *) { D9MT_TRACE();
   rt_trace_present();
   AutoTestPresent();
+  ProfPresent();
   g_draw_index = 0;
   if (pSourceRect || pDestRect || hDestWindowOverride) {
     static bool warned = false;

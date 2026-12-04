@@ -104,5 +104,47 @@ inline void dump_and_reset() {
   ::dxmt::Logger::info(out);
 }
 }
-#define D9MT_TRACE() \
-  do { static ::d9mt_trace::Slot *d9mt_slot_ = ::d9mt_trace::slot_for(__func__); if (d9mt_slot_) d9mt_slot_->count++; ::d9mt_trace::heapwatch::on_call(__func__); } while (0)
+// D9MT_PROF=<ms>: per-frame spike profiler. Times every traced D3D9 entry point (outermost call only, rdtsc) and, for
+// each frame longer than <ms> (default 25), logs how much of it was spent inside d3d9 and in which methods; the rest
+// is the game's own code. A once-per-second summary line is logged too. Off (no timing) when unset.
+namespace d9mt_trace {
+namespace prof {
+inline const double g_threshold_ms = [] { const char *v = getenv("D9MT_PROF"); return v && *v ? (atof(v) > 0 ? atof(v) : 25.0) : 0.0; }();
+inline const bool g_on = g_threshold_ms > 0;
+inline uint64_t g_ticks[256];
+inline unsigned g_calls[256];
+inline uint64_t g_api_ticks;
+inline uint64_t g_pso_ticks;   // CreatePSO slow path (state changed): key build + shader variants + Metal PSO
+inline unsigned g_pso_slow, g_pso_new; // slow-path calls, newly created Metal PSOs
+inline thread_local int t_depth;
+inline uint64_t now() { return __builtin_ia32_rdtsc(); }
+struct Timer {
+  uint64_t &acc; uint64_t t0;
+  explicit Timer(uint64_t &a) : acc(a), t0(g_on ? now() : 0) {}
+  ~Timer() { if (g_on) acc += now() - t0; }
+};
+struct Scope {
+  unsigned idx;
+  uint64_t t0;
+  bool counted, on;
+  explicit Scope(Slot *s)
+      : idx(s ? (unsigned)(s - g_slots) : 0), t0(0), counted(g_on && s), on(counted && t_depth++ == 0) {
+    if (on) t0 = now();
+  }
+  ~Scope() {
+    if (!counted) return;
+    t_depth--;
+    if (!on) return;
+    uint64_t dt = now() - t0;
+    g_ticks[idx] += dt;
+    g_calls[idx]++;
+    g_api_ticks += dt;
+  }
+};
+}
+}
+#define D9MT_TRACE()                                                                                     \
+  static ::d9mt_trace::Slot *d9mt_slot_ = ::d9mt_trace::slot_for(__func__);                             \
+  if (d9mt_slot_) d9mt_slot_->count++;                                                                   \
+  ::d9mt_trace::heapwatch::on_call(__func__);                                                            \
+  ::d9mt_trace::prof::Scope d9mt_prof_scope_(d9mt_slot_)

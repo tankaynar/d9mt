@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <math.h>
+#include <errno.h>
 
 #define GAME_STATE (*(volatile int *)0xC8D4C0)
 #define MENU ((volatile uint8_t *)0xBA6748)
@@ -39,7 +40,14 @@ static FILE *g_log;
 static struct {
   int slot, hour, minute, weather, skip_intro, settle, has_pos, has_heading, cam_behind, area, quit_after;
   float x, y, z, heading_deg;
-} cfg = {0, -1, -1, -1, 1, 120, 0, 0, 1, -1, 0, 0, 0, 0, 0};
+  int frame_limiter; // -1 keep, 0 force off, 1 force on (FrontEndMenuManager+0x4C = 0xBA6794, checked at 0x748D62)
+  float speed;        // drive mode: metres/second along route (0 = stand still)
+  int nroute;
+  float route[32][2]; // drive mode waypoints (x,y); z follows the ground (CWorld::FindGroundZForCoord)
+  float time_rate;    // game minutes per frame (time sweep), 0 = off
+  int weather_cycle;  // frames per weather (cycles weather types 0..19), 0 = off
+  float spin;         // degrees per frame: turn CJ and keep the camera behind him (camera sweep)
+} cfg = {0, -1, -1, -1, 1, 120, 0, 0, 1, -1, 0, 0, 0, 0, 0, -1, 0, 0, {{0}}, 0, 0, 0};
 
 static void logf_(const char *fmt, ...) {
   if (!g_log) return;
@@ -70,9 +78,25 @@ static void load_scenario(const char *path) {
     else if (!strcmp(k, "skip_intro")) cfg.skip_intro = atoi(v);
     else if (!strcmp(k, "settle")) cfg.settle = atoi(v);
     else if (!strcmp(k, "cam_behind")) cfg.cam_behind = atoi(v);
+    else if (!strcmp(k, "spin")) cfg.spin = (float)atof(v);
+    else if (!strcmp(k, "time_rate")) cfg.time_rate = (float)atof(v);
+    else if (!strcmp(k, "weather_cycle")) cfg.weather_cycle = atoi(v);
     else if (!strcmp(k, "pos")) cfg.has_pos = sscanf(v, "%f,%f,%f", &cfg.x, &cfg.y, &cfg.z) == 3;
     else if (!strcmp(k, "area")) cfg.area = atoi(v);
     else if (!strcmp(k, "quit_after")) cfg.quit_after = atoi(v);
+    else if (!strcmp(k, "frame_limiter")) cfg.frame_limiter = atoi(v);
+    else if (!strcmp(k, "speed")) cfg.speed = (float)atof(v);
+    else if (!strcmp(k, "route")) {
+      const char *q = v;
+      cfg.nroute = 0;
+      while (*q && cfg.nroute < 32) {
+        float a, b; int used = 0;
+        if (sscanf(q, " %f , %f%n", &a, &b, &used) != 2) break;
+        cfg.route[cfg.nroute][0] = a; cfg.route[cfg.nroute][1] = b; cfg.nroute++;
+        q += used;
+        while (*q == ' ' || *q == ';') q++;
+      }
+    }
     else if (!strcmp(k, "heading")) { cfg.heading_deg = (float)atof(v); cfg.has_heading = 1; }
   }
   fclose(f);
@@ -82,6 +106,7 @@ static void load_scenario(const char *path) {
 }
 
 static void freeze_world(void) {
+  if (cfg.frame_limiter >= 0) MENU[0x4C] = (uint8_t)cfg.frame_limiter;
   if (cfg.weather >= 0) ((ForceWeatherNow_t)0x72A4F0)(cfg.weather);
   if (cfg.hour >= 0) {
     *(volatile uint8_t *)0xB70153 = (uint8_t)cfg.hour;
@@ -90,7 +115,182 @@ static void freeze_world(void) {
   }
 }
 
-static int g_phase = 0, g_frames = 0, g_last_state = -1;
+static int g_phase = 0, g_frames = 0, g_last_state = -1, g_scene_frames = 0;
+
+static void write_file(const char *name, const char *text) {
+  char path[MAX_PATH * 2];
+  snprintf(path, sizeof path, "%s\\d9mt_auto", g_dir);
+  CreateDirectoryA(path, NULL); // d9mt creates it; under wined3d nobody else does
+  snprintf(path, sizeof path, "%s\\d9mt_auto\\%s", g_dir, name);
+  HANDLE h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h == INVALID_HANDLE_VALUE) { logf_("cannot write %s (error %lu)", path, GetLastError()); return; }
+  DWORD n;
+  WriteFile(h, text, (DWORD)strlen(text), &n, NULL);
+  CloseHandle(h);
+}
+
+// Renderer-independent frame timing (game frames = CTimer::Update calls) after the scene mark, so wined3d and d9mt
+// runs compare like for like. D9MT_AUTO_FPS_FROM / D9MT_AUTO_EXIT_AT are honoured here too; when d3d9.dll is not
+// d9mt (wined3d), this mod writes fps.txt/done.txt and terminates the process itself. Result: mod_fps.txt.
+static double *g_ms; static int g_nms, g_fps_from, g_exit_at, g_not_d9mt;
+static LARGE_INTEGER g_ft_last, g_ft_freq;
+static int cmpd(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+static void frame_timing(int frame) {
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  if (!g_ft_freq.QuadPart) QueryPerformanceFrequency(&g_ft_freq);
+  if (frame > g_fps_from && g_ft_last.QuadPart && g_ms && g_nms < 200000)
+    g_ms[g_nms++] = (double)(now.QuadPart - g_ft_last.QuadPart) * 1000.0 / (double)g_ft_freq.QuadPart;
+  g_ft_last = now;
+  if (g_exit_at && frame == g_exit_at) {
+    char text[256] = "frames=0\n";
+    if (g_nms) {
+      double sum = 0; for (int i = 0; i < g_nms; i++) sum += g_ms[i];
+      qsort(g_ms, g_nms, sizeof(double), cmpd);
+      #define PCT(p) g_ms[(int)((p) * (g_nms - 1))]
+      snprintf(text, sizeof text, "frames=%d avg_fps=%.2f median_fps=%.2f p5_fps=%.2f p1_fps=%.2f worst_ms=%.1f\n", g_nms,
+               1000.0 * g_nms / sum, 1000.0 / PCT(0.5), 1000.0 / PCT(0.95), 1000.0 / PCT(0.99), g_ms[g_nms - 1]);
+    }
+    write_file("mod_fps.txt", text);
+    logf_("mod frame timing: %s", text);
+    if (g_not_d9mt) {
+      write_file("fps.txt", text);
+      write_file("done.txt", "mod exit\n");
+      TerminateProcess(GetCurrentProcess(), 0);
+    }
+  }
+}
+
+
+// In-process sampling profiler: D9MT_AUTO_SAMPLE=<start_frame>,<seconds>[,<hz>]. From scene frame <start_frame> a
+// thread suspends the main (game) thread at ~<hz> (default 1000), records EIP and up to 15 likely return addresses
+// found on its stack (dwords pointing into gta_sa.exe .text right after a call instruction), and resumes it.
+// Output d9mt_auto\samples.bin: records of { uint32 eip, uint32 n, uint32 ret[15] }. Analyse with tools/profile.py.
+typedef struct { uint32_t eip, n, ret[15]; } Sample;
+static HANDLE g_main_thread;
+static int g_sample_start = -1, g_sample_secs, g_sample_hz = 1000, g_sampler_started;
+
+static int is_ret_addr(uint32_t a) {
+  if (a < 0x401005 || a >= 0x856E00) return 0;
+  const uint8_t *p = (const uint8_t *)(uintptr_t)a;
+  if (p[-5] == 0xE8) return 1;                                   // call rel32
+  if (p[-6] == 0xFF && (p[-5] & 0x38) == 0x10) return 1;         // call [disp32] / call [reg+disp32]
+  if (p[-3] == 0xFF && (p[-2] & 0x38) == 0x10) return 1;         // call [reg+disp8]
+  if (p[-2] == 0xFF && (p[-1] & 0x38) == 0x10) return 1;         // call reg / call [reg]
+  return 0;
+}
+
+static DWORD WINAPI sampler_thread(LPVOID unused) {
+  int max = g_sample_secs * g_sample_hz + 1000;
+  Sample *buf = (Sample *)malloc(sizeof(Sample) * max);
+  if (!buf) return 0;
+  int n = 0;
+  timeBeginPeriod(1);
+  LARGE_INTEGER f, t0, now;
+  QueryPerformanceFrequency(&f);
+  QueryPerformanceCounter(&t0);
+  double period_us = 1e6 / g_sample_hz, next_us = 0;
+  logf_("sampler: %d s at %d Hz", g_sample_secs, g_sample_hz);
+  for (;;) {
+    QueryPerformanceCounter(&now);
+    double us = (double)(now.QuadPart - t0.QuadPart) * 1e6 / (double)f.QuadPart;
+    if (us > g_sample_secs * 1e6 || n >= max) break;
+    if (us < next_us) { if (next_us - us > 1500) Sleep(1); else SwitchToThread(); continue; }
+    next_us += period_us;
+    DWORD prev = SuspendThread(g_main_thread);
+    if (prev == (DWORD)-1) { logf_("sampler: SuspendThread failed (%lu)", GetLastError()); break; }
+    if (prev != 0 && n < 50) logf_("sampler: previous suspend count %lu at sample %d", prev, n);
+    if (n % (g_sample_hz) == 0) logf_("sampler: %d samples, game frame %d", n, g_scene_frames);
+    CONTEXT c;
+    c.ContextFlags = CONTEXT_CONTROL;
+    if (GetThreadContext(g_main_thread, &c)) {
+      Sample *s = &buf[n++];
+      s->eip = c.Eip; s->n = 0;
+      const uint32_t *sp = (const uint32_t *)(uintptr_t)c.Esp;
+      MEMORY_BASIC_INFORMATION mi;
+      if (VirtualQuery(sp, &mi, sizeof mi)) {
+        const uint32_t *end = (const uint32_t *)((uint8_t *)mi.BaseAddress + mi.RegionSize);
+        for (int k = 0; k < 512 && sp + k < end && s->n < 15; k++)
+          if (is_ret_addr(sp[k])) s->ret[s->n++] = sp[k];
+      }
+    }
+    DWORD r = ResumeThread(g_main_thread);
+    if (r != 1 && n < 50) logf_("sampler: ResumeThread returned %lu", r);
+  }
+  timeEndPeriod(1);
+  char path[MAX_PATH * 2];
+  // Not in the game folder: a mod hooks file creation there (new files under GTA_SA_1.0 fail with "path not found").
+  char tmp[MAX_PATH];
+  GetTempPathA(MAX_PATH, tmp);
+  snprintf(path, sizeof path, "%sd9mt_samples.bin", tmp);
+  HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  DWORD w;
+  if (h != INVALID_HANDLE_VALUE) { WriteFile(h, buf, n * sizeof(Sample), &w, NULL); CloseHandle(h); }
+  else {
+    DWORD err = GetLastError();
+    char cwd[MAX_PATH] = "";
+    GetCurrentDirectoryA(MAX_PATH, cwd);
+    char d[MAX_PATH * 2];
+    snprintf(d, sizeof d, "%s\\d9mt_auto", g_dir);
+    logf_("sampler: cannot create %s (error %lu); attrs gamedir=%lx autodir=%lx cwd=%s", path, err,
+          GetFileAttributesA(g_dir), GetFileAttributesA(d), cwd);
+    FILE *f = fopen(path, "wb");
+    if (f) { fwrite(buf, sizeof(Sample), n, f); fclose(f); logf_("sampler: written with fopen"); }
+    else logf_("sampler: fopen failed too (errno %d)", errno);
+  }
+  QueryPerformanceCounter(&now);
+  logf_("sampler: %d samples in %.1f s written", n, (double)(now.QuadPart - t0.QuadPart) / (double)f.QuadPart);
+  return 0;
+}
+
+static void maybe_start_sampler(int frame) {
+  if (g_sampler_started || g_sample_start < 0 || frame < g_sample_start) return;
+  g_sampler_started = 1;
+  DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread,
+                  THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
+  CloseHandle(CreateThread(NULL, 0, sampler_thread, NULL, 0, NULL));
+}
+
+// Drive mode: move CJ along the route at cfg.speed (car-like streaming load), facing the direction of travel with the
+// camera behind him. CPed::Teleport keeps the world sectors right; ground height from FindGroundZForCoord 0x569660
+// (cdecl float(float x, float y): vertical probe down from z=1000). Loops the route.
+static int g_seg = 0;
+static float g_px, g_py, g_pz;
+static LARGE_INTEGER g_drive_last, g_freq;
+static void drive(void *ped) {
+  if (cfg.speed <= 0 || cfg.nroute < 2) return;
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  if (!g_freq.QuadPart) {
+    QueryPerformanceFrequency(&g_freq);
+    g_px = cfg.route[0][0]; g_py = cfg.route[0][1]; g_pz = cfg.z; g_seg = 1; g_drive_last = now;
+    logf_("drive: %d waypoints at %.1f m/s", cfg.nroute, cfg.speed);
+  }
+  float dt = (float)(now.QuadPart - g_drive_last.QuadPart) / (float)g_freq.QuadPart;
+  g_drive_last = now;
+  if (dt > 0.1f) dt = 0.1f; // long frame: don't jump far (the real car would not either at this frame rate)
+  float step = cfg.speed * dt, dx = 0, dy = 0;
+  while (step > 0) {
+    float tx = cfg.route[g_seg][0], ty = cfg.route[g_seg][1];
+    dx = tx - g_px; dy = ty - g_py;
+    float d = sqrtf(dx * dx + dy * dy);
+    if (d <= step) {
+      g_px = tx; g_py = ty; step -= d;
+      g_seg = (g_seg + 1) % cfg.nroute;
+      logf_("drive: waypoint %d reached", g_seg);
+      continue;
+    }
+    g_px += dx / d * step; g_py += dy / d * step;
+    break;
+  }
+  float gz = ((float(__cdecl *)(float, float))0x569660)(g_px, g_py);
+  if (gz > -50.0f && gz < 900.0f) g_pz = gz + 1.0f;
+  ((Teleport_t)0x5E4110)(ped, g_px, g_py, g_pz, 0);
+  float r = atan2f(-dx, dy); // GTA heading: 0 = +Y, counter-clockwise
+  *(volatile float *)((uint8_t *)ped + 0x558) = r;
+  *(volatile float *)((uint8_t *)ped + 0x55C) = r;
+  ((ThisVoid_t)0x50BD40)((void *)0xB6F028);
+}
 
 static void tick(void) {
   int state = GAME_STATE;
@@ -100,8 +300,18 @@ static void tick(void) {
   case 0: // wait for the main menu, then replay the menu's load-slot action
     if (cfg.skip_intro && (state == 2 || state == 4)) { GAME_STATE = state + 1; logf_("skipped movie state %d", state); }
     if (state == 7 && g_frames > 30) {
+      if (!((CheckSlot_t)0x5D1380)(cfg.slot)) {
+        // e.g. a save made with mods that are currently disabled: fall back to the first slot the game accepts
+        int found = -1;
+        for (int i = 0; i < 8; i++) {
+          int ok = ((CheckSlot_t)0x5D1380)(i) != 0;
+          logf_("slot %d %s", i, ok ? "valid" : "not valid");
+          if (ok && found < 0) found = i;
+        }
+        if (found < 0) logf_("slot %d not valid and no valid slot — trying to load slot %d anyway", cfg.slot, cfg.slot);
+        else { logf_("slot %d not valid — using slot %d", cfg.slot, found); cfg.slot = found; }
+      }
       MENU[0x15F] = (uint8_t)cfg.slot;
-      if (!((CheckSlot_t)0x5D1380)(cfg.slot)) { logf_("slot %d not valid — aborting", cfg.slot); g_phase = 9; break; }
       if (!MENU[0xE9]) ((ThisVoid_t)0x573330)((void *)MENU);
       MENU[0x32] = 1;
       *(volatile uint8_t *)0xB72910 = 0;
@@ -155,6 +365,11 @@ static void tick(void) {
       Void_t mark = d3d9 ? (Void_t)GetProcAddress(d3d9, "d9mt_autotest_mark") : NULL;
       logf_("scene ready, mark %s", mark ? "sent to d9mt" : "unavailable (not d9mt)");
       if (mark) mark();
+      g_not_d9mt = !mark;
+      const char *e = getenv("D9MT_AUTO_FPS_FROM"); g_fps_from = e ? atoi(e) : 0;
+      e = getenv("D9MT_AUTO_EXIT_AT"); g_exit_at = e ? atoi(e) : 0;
+      g_ms = (double *)malloc(200000 * sizeof(double));
+      if ((e = getenv("D9MT_AUTO_SAMPLE")) && *e) sscanf(e, "%d,%d,%d", &g_sample_start, &g_sample_secs, &g_sample_hz);
       g_phase = 3;
       g_frames = 0;
     }
@@ -162,7 +377,32 @@ static void tick(void) {
   }
   case 3: // hold the scene still until d9mt exits the process (or quit the game normally: quit_after=N)
     freeze_world();
-    if (cfg.quit_after > 0 && ++g_frames >= cfg.quit_after) {
+    frame_timing(++g_scene_frames);
+    maybe_start_sampler(g_scene_frames);
+    if (cfg.speed > 0) { void *ped = ((FindPlayerPed_t)0x56E210)(-1); if (ped) drive(ped); }
+    if (cfg.time_rate > 0) {
+      int start = (cfg.hour >= 0 ? cfg.hour : 12) * 60 + (cfg.minute > 0 ? cfg.minute : 0);
+      int t = (start + (int)(cfg.time_rate * (float)g_scene_frames)) % 1440;
+      *(volatile uint8_t *)0xB70153 = (uint8_t)(t / 60);
+      *(volatile uint8_t *)0xB70152 = (uint8_t)(t % 60);
+      if (g_scene_frames % 60 == 0) logf_("frame %d time %02d:%02d", g_scene_frames, t / 60, t % 60);
+    }
+    if (cfg.weather_cycle > 0 && g_scene_frames % cfg.weather_cycle == 1) {
+      int w = (g_scene_frames / cfg.weather_cycle) % 20;
+      ((ForceWeatherNow_t)0x72A4F0)(w);
+      logf_("frame %d weather %d", g_scene_frames, w);
+    }
+    if (cfg.spin != 0) {
+      void *ped = ((FindPlayerPed_t)0x56E210)(-1);
+      if (ped) {
+        float r = (cfg.heading_deg + cfg.spin * (float)g_scene_frames) * 3.14159265f / 180.0f;
+        while (r > 3.14159265f) r -= 6.2831853f;
+        *(volatile float *)((uint8_t *)ped + 0x558) = r;
+        *(volatile float *)((uint8_t *)ped + 0x55C) = r;
+        ((ThisVoid_t)0x50BD40)((void *)0xB6F028);
+      }
+    }
+    if (cfg.quit_after > 0 && g_frames >= cfg.quit_after) {
       logf_("requesting normal game quit (RsGlobal.quit 0xC17050 = 1)");
       *(volatile int *)0xC17050 = 1;
       g_phase = 4;
