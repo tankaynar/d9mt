@@ -1,4 +1,5 @@
 
+#include "util_env.hpp"
 #include "d3d9_interface.hpp"
 #include <algorithm>
 #include <vector>
@@ -367,6 +368,19 @@ HRESULT STDMETHODCALLTYPE D3D9Interface::CreateDevice(
     return D9MT_FAIL(D3DERR_INVALIDCALL);
 
   *ppReturnedDeviceInterface = nullptr;
+
+  // Like Windows D3D9 (and Wine/DXVK): without D3DCREATE_FPU_PRESERVE the calling thread's x87 FPU is switched to
+  // single precision, round to nearest, all exceptions masked. Games depend on it: GTA SA's CWeather::Update
+  // compares the hour fraction computed on the FPU with the float stored last frame; at extended precision an
+  // unchanged clock (slow motion, e.g. the V HUD weapon wheel) compares "smaller" and switches weather every frame.
+  if (!(BehaviorFlags & D3DCREATE_FPU_PRESERVE) && !env::getEnvVar("D9MT_FPU_PRESERVE").size()) {
+#if defined(__i386__) || defined(__x86_64__)
+    uint16_t cw;
+    __asm__ volatile("fnstcw %0" : "=m"(cw));
+    cw = (cw & ~0xf3f) | 0x3f;
+    __asm__ volatile("fldcw %0" : : "m"(cw));
+#endif
+  }
 
   try {
     *ppReturnedDeviceInterface = new D3D9Device(this, hFocusWindow, pPresentationParameters);

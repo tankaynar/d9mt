@@ -3914,7 +3914,11 @@ void D3D9Device::AutoTestPresent() {
       double dab = dist(fa, fb), dbc = dist(fb, fc), dac = dist(fa, fc);
       if (dab >= 0 && dbc >= 0 && dac >= 0) {
         double m = std::min(dab, dbc);
-        if (logf) { fprintf(logf, "%llu %.2f %.2f %.2f\n", (unsigned long long)(n - 1), dab, dbc, dac); fflush(logf); }
+        double sky[3] = {0, 0, 0}; unsigned sn = 0; // mean RGB of the top 64 rows of frame B (sky colour)
+        for (UINT y = 0; y < 64 && y < h; y += 4)
+          for (UINT x = 0; x < w; x += 8) { size_t o = ((size_t)y * w + x) * 4; sky[0] += fb[o + 2]; sky[1] += fb[o + 1]; sky[2] += fb[o]; sn++; }
+        if (logf) { fprintf(logf, "%llu %.2f %.2f %.2f sky %.1f %.1f %.1f\n", (unsigned long long)(n - 1), dab, dbc, dac,
+                            sky[0] / sn, sky[1] / sn, sky[2] / sn); fflush(logf); }
         static const double thr = [] { const char *v = getenv("D9MT_AUTO_FLASH_THR"); return v ? atof(v) : 6.0; }();
         if (m > thr && m > 2.5 * dac && dumps < 8) {
           char path[64];

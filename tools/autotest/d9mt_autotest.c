@@ -47,8 +47,9 @@ static struct {
   float time_rate;    // game minutes per frame (time sweep), 0 = off
   int weather_cycle;  // frames per weather (cycles weather types 0..19), 0 = off
   int hold_vk, hold_from, hold_to; // hold_key=<vk>,<from>,<to>: key down during scene frames [from,to)
+  int slow_from, slow_to; float slow_scale; // slowmo=<from>,<to>,<scale>: CTimer::ms_fTimeScale 0xB7CB64
   float spin;         // degrees per frame: turn CJ and keep the camera behind him (camera sweep)
-} cfg = {0, -1, -1, -1, 1, 120, 0, 0, 1, -1, 0, 0, 0, 0, 0, -1, 0, 0, {{0}}, 0, 0, 0, 0, 0, 0};
+} cfg = {0, -1, -1, -1, 1, 120, 0, 0, 1, -1, 0, 0, 0, 0, 0, -1, 0, 0, {{0}}, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
 static void logf_(const char *fmt, ...) {
   if (!g_log) return;
@@ -80,6 +81,7 @@ static void load_scenario(const char *path) {
     else if (!strcmp(k, "settle")) cfg.settle = atoi(v);
     else if (!strcmp(k, "cam_behind")) cfg.cam_behind = atoi(v);
     else if (!strcmp(k, "spin")) cfg.spin = (float)atof(v);
+    else if (!strcmp(k, "slowmo")) sscanf(v, "%d,%d,%f", &cfg.slow_from, &cfg.slow_to, &cfg.slow_scale);
     else if (!strcmp(k, "hold_key")) sscanf(v, "%d,%d,%d", &cfg.hold_vk, &cfg.hold_from, &cfg.hold_to);
     else if (!strcmp(k, "time_rate")) cfg.time_rate = (float)atof(v);
     else if (!strcmp(k, "weather_cycle")) cfg.weather_cycle = atoi(v);
@@ -294,6 +296,36 @@ static void drive(void *ped) {
   ((ThisVoid_t)0x50BD40)((void *)0xB6F028);
 }
 
+// Weather-change tracing (scenarios with hold_key/slowmo): who calls ForceWeatherNow 0x72A4F0 and
+// SetWeatherToAppropriateTypeNow 0x72A790, plus per-frame changes of Old/New weather (CWeather::Update path).
+void __cdecl weather_call_log(int which, int arg, unsigned ret) {
+  logf_("weather call %s(%d) from %08x (wOld=%d wNew=%d interp=%.6f t=%02d:%02d:%02d)", which == 1 ? "ForceWeatherNow" : "SetAppropriate",
+        arg, ret, *(volatile short *)0xC81320, *(volatile short *)0xC8131C, *(volatile float *)0xC8130C,
+        *(volatile uint8_t *)0xB70153, *(volatile uint8_t *)0xB70152, *(volatile uint8_t *)0xB70150);
+}
+void hook_fwn(void); void hook_appr(void);
+__asm__(".globl _hook_fwn\n_hook_fwn:\n"
+        "  pushal\n  pushl 32(%esp)\n  movswl 40(%esp), %eax\n  pushl %eax\n  pushl $1\n"
+        "  call _weather_call_log\n  addl $12, %esp\n  popal\n  pushl $0x402157\n  ret\n"
+        ".globl _hook_appr\n_hook_appr:\n"
+        "  pushal\n  pushl 32(%esp)\n  pushl $0\n  pushl $2\n"
+        "  call _weather_call_log\n  addl $12, %esp\n  popal\n"
+        "  subl $0xc, %esp\n  leal 0(%esp), %eax\n  pushl $0x72a797\n  ret\n");
+static void patch_jmp(uint32_t at, void *to) {
+  DWORD old; VirtualProtect((void *)at, 5, PAGE_EXECUTE_READWRITE, &old);
+  uint8_t *p = (uint8_t *)at; p[0] = 0xE9; *(int32_t *)(p + 1) = (int32_t)((uint32_t)to - (at + 5));
+  VirtualProtect((void *)at, 5, old, &old); FlushInstructionCache(GetCurrentProcess(), (void *)at, 5);
+}
+static void install_weather_hooks(void) {
+  const uint8_t *a = (const uint8_t *)0x72A4F0, *b = (const uint8_t *)0x72A790;
+  logf_("weather hooks: 72A4F0 = %02x %02x %02x %02x %02x, 72A790 = %02x %02x %02x %02x %02x %02x %02x", a[0], a[1], a[2], a[3], a[4],
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6]);
+  if (a[0] == 0xE9 && *(int32_t *)(a + 1) == (int32_t)(0x402157 - 0x72A4F5)) patch_jmp(0x72A4F0, (void *)hook_fwn);
+  else logf_("ForceWeatherNow entry not the expected jmp 0x402157 - not hooked");
+  if (b[0] == 0x83 && b[1] == 0xEC && b[2] == 0x0C && b[3] == 0x8D && b[4] == 0x04 && b[5] == 0x24) patch_jmp(0x72A790, (void *)hook_appr);
+  else logf_("SetWeatherToAppropriateTypeNow entry unexpected - not hooked");
+}
+
 static void tick(void) {
   int state = GAME_STATE;
   if (state != g_last_state) { logf_("game state %d -> %d (phase %d)", g_last_state, state, g_phase); g_last_state = state; }
@@ -382,6 +414,23 @@ static void tick(void) {
     frame_timing(++g_scene_frames);
     maybe_start_sampler(g_scene_frames);
     if (cfg.speed > 0) { void *ped = ((FindPlayerPed_t)0x56E210)(-1); if (ped) drive(ped); }
+    if (cfg.slow_to > 0 && g_scene_frames >= cfg.slow_from && g_scene_frames <= cfg.slow_to)
+      *(volatile float *)0xB7CB64 = g_scene_frames == cfg.slow_to ? 1.0f : cfg.slow_scale;
+    if (cfg.hold_vk || cfg.slow_to) {
+      static int hooked = 0; static short lo = -2, ln = -2; static float li = -1;
+      if (!hooked) { install_weather_hooks(); hooked = 1; }
+      if (g_scene_frames % 100 == 1) { unsigned short cw; __asm__ volatile("fnstcw %0" : "=m"(cw)); logf_("x87 control word %04x (PC=%d)", cw, (cw >> 8) & 3); }
+      short wo = *(volatile short *)0xC81320, wn = *(volatile short *)0xC8131C; float wi = *(volatile float *)0xC8130C;
+      if (wo != lo || wn != ln) logf_("weather change frame %d: %d/%d -> %d/%d interp %.6f -> %.6f", g_scene_frames, lo, ln, wo, wn, li, wi);
+      lo = wo; ln = wn; li = wi;
+    }
+    if ((cfg.hold_vk || cfg.slow_to) && g_scene_frames % 10 == 0) { // game-side state: clock, time scale, weather blend, timecycle colours
+      const uint8_t *cs = (const uint8_t *)0xB7C4A0; // CTimeCycle::m_CurrentColours
+      char hex[3 * 0x60 + 1]; for (int i = 0; i < 0x60; i++) sprintf(hex + 3 * i, "%02x ", cs[i]);
+      logf_("gs %d t=%02d:%02d scale=%.3f wOld=%d wNew=%d interp=%.3f cc=%s", g_scene_frames, *(volatile uint8_t *)0xB70153,
+            *(volatile uint8_t *)0xB70152, *(volatile float *)0xB7CB64, *(volatile short *)0xC81320, *(volatile short *)0xC8131C,
+            *(volatile float *)0xC8130C, hex);
+    }
     if (cfg.hold_vk) {
       if (g_scene_frames == cfg.hold_from) { keybd_event((BYTE)cfg.hold_vk, 0, 0, 0); logf_("frame %d key %d down", g_scene_frames, cfg.hold_vk); }
       else if (g_scene_frames > cfg.hold_from && g_scene_frames < cfg.hold_to && g_scene_frames % 10 == 0)
