@@ -24,6 +24,34 @@ anything in `src/d3d9` or `src/airconv`.
 
 The D3D10/11 parts inherited from DXMT are still in the tree and still build. I don't work on them.
 
+## Performance
+
+These were measured on a MacBook Air M3 (8 GB) running WineCX 24.0.7, with the game at 1440x932 and the in-game
+frame limiter off. Every figure comes from a single run, so read them as rough, not precise.
+
+The `drive` autotest scenario, with the full mod set:
+
+| Setup | avg fps | 1% low |
+| --- | ---: | ---: |
+| wined3d | 32.0 | – |
+| d9mt | 36.0 | 25.9 |
+| d9mt + SSE patch (`tools/ssepatch`) | 42.3 | 29.3 |
+| d9mt + SSE patch + rosettax87_jit | **104.7** | **71–75** |
+
+I only measured wined3d without the x87 fixes, so compare it with the plain d9mt row. The rows below that show
+what the x87 work adds on top, and nearly all of the jump comes from rosettax87_jit (see below).
+
+An earlier comparison, before the x87 work: about 54 s of standing and then driving.
+
+| Renderer | avg | median | 5th pct | min |
+| --- | ---: | ---: | ---: | ---: |
+| wined3d | 50.7 | 47.9 | 38.2 | 36.1 |
+| d9mt, vsync | 58.9 | 54.9 | 48.8 | 45.6 |
+| d9mt, no vsync | 59.9 | 58.7 | 46.6 | 39.0 |
+
+`tools/fpscompare.py` turns the logs into these numbers. d9mt writes a fps line every second, and for wined3d you
+get the same thing from `WINEDEBUG=+fps`.
+
 ## Building
 
 You need macOS with Xcode (Metal toolchain), Meson, Ninja, LLVM 15 and a Wine build tree for the headers and
@@ -60,8 +88,8 @@ The destination path is hardcoded near the top of the script; change it if your 
 
 On Apple Silicon this matters more than anything d9mt does. GTA SA (and most games from that era) does its maths
 with x87 floating point, and plain Rosetta runs x87 code extremely slowly. In my microbenchmark it was about 70x
-slower than with the JIT. [rosettax87_jit](https://github.com/Lifeisawful/rosettax87_jit) fixes that. On my M3 Air,
-driving with the full mod set went from 42 to 105 fps on average, and the 1% lows went from 29 to about 72.
+slower than with the JIT. [rosettax87_jit](https://github.com/Lifeisawful/rosettax87_jit) fixes that. In the drive
+test it took the average from 42 to 105 fps (see the table above).
 
 Wrapping `wine` in `runtime_loader` isn't enough under CrossOver, though. CrossOver starts each Windows process
 through a hard link of `wine-preloader` in a temp folder, so the loader only ends up attached to the launcher stub
