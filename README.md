@@ -56,6 +56,31 @@ BUILD=build32-rel ./install-d3d9.sh
 
 The destination path is hardcoded near the top of the script; change it if your wrapper lives somewhere else.
 
+## Use rosettax87_jit
+
+On Apple Silicon this matters more than anything d9mt does. GTA SA (and most games from that era) does its maths
+with x87 floating point, and plain Rosetta runs x87 code extremely slowly. In my microbenchmark it was about 70x
+slower than with the JIT. [rosettax87_jit](https://github.com/Lifeisawful/rosettax87_jit) fixes that. On my M3 Air,
+driving with the full mod set went from 42 to 105 fps on average, and the 1% lows went from 29 to about 72.
+
+Wrapping `wine` in `runtime_loader` isn't enough under CrossOver, though. CrossOver starts each Windows process
+through a hard link of `wine-preloader` in a temp folder, so the loader only ends up attached to the launcher stub
+and never to the game. If the fps doesn't change when you turn the JIT on and off, that's what's happening.
+`tools/x87shim.sh` swaps that link for a shim that runs the game under `runtime_loader`. The folder lives in
+`$TMPDIR`, so run it before every launch:
+
+```sh
+tools/x87shim.sh install ".../YourWrapper.app/Contents/SharedSupport/wine" gta_sa.exe
+tools/x87shim.sh uninstall ".../YourWrapper.app/Contents/SharedSupport/wine" gta_sa.exe
+```
+
+The script expects the loader at `~/rosettax87_jit/build/bin/runtime_loader`.
+
+One catch: the JIT ignores the x87 precision-control bits, so code that relies on single-precision rounding can
+behave differently. In SA this makes the weather flicker in slow motion (the V HUD weapon wheel, for example).
+`tools/x87fix/` builds `gta_sa_x87fix.asi`, which patches that one comparison. Drop it in the game folder.
+Set `GTA_X87FIX=0` to turn it off.
+
 ## Runtime switches
 
 Set these in the wrapper's environment. Most exist to bisect a rendering difference against wined3d.
