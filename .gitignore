@@ -17,3 +17,14 @@ ref.sh
 *.test
 releases
 prefixes
+# local build dirs and scratch output
+build*/
+!build-*.txt
+bench/
+cache-backup/
+ci-artifacts/
+
+# built mods and generated files
+*.asi
+*.pickle
+tools/*.s

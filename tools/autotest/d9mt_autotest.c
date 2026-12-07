@@ -48,8 +48,9 @@ static struct {
   int weather_cycle;  // frames per weather (cycles weather types 0..19), 0 = off
   int hold_vk, hold_from, hold_to; // hold_key=<vk>,<from>,<to>: key down during scene frames [from,to)
   int slow_from, slow_to; float slow_scale; // slowmo=<from>,<to>,<scale>: CTimer::ms_fTimeScale 0xB7CB64
+  int weapon_slot, mouse_from, mouse_to; // weapon_slot=<n> (CPed::SetCurrentWeapon), hold_mouse=<from>,<to> (LMB)
   float spin;         // degrees per frame: turn CJ and keep the camera behind him (camera sweep)
-} cfg = {0, -1, -1, -1, 1, 120, 0, 0, 1, -1, 0, 0, 0, 0, 0, -1, 0, 0, {{0}}, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+} cfg = {0, -1, -1, -1, 1, 120, 0, 0, 1, -1, 0, 0, 0, 0, 0, -1, 0, 0, {{0}}, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0};
 
 static void logf_(const char *fmt, ...) {
   if (!g_log) return;
@@ -82,6 +83,8 @@ static void load_scenario(const char *path) {
     else if (!strcmp(k, "cam_behind")) cfg.cam_behind = atoi(v);
     else if (!strcmp(k, "spin")) cfg.spin = (float)atof(v);
     else if (!strcmp(k, "slowmo")) sscanf(v, "%d,%d,%f", &cfg.slow_from, &cfg.slow_to, &cfg.slow_scale);
+    else if (!strcmp(k, "weapon_slot")) cfg.weapon_slot = atoi(v);
+    else if (!strcmp(k, "hold_mouse")) sscanf(v, "%d,%d", &cfg.mouse_from, &cfg.mouse_to);
     else if (!strcmp(k, "hold_key")) sscanf(v, "%d,%d,%d", &cfg.hold_vk, &cfg.hold_from, &cfg.hold_to);
     else if (!strcmp(k, "time_rate")) cfg.time_rate = (float)atof(v);
     else if (!strcmp(k, "weather_cycle")) cfg.weather_cycle = atoi(v);
@@ -436,6 +439,29 @@ static void tick(void) {
       else if (g_scene_frames > cfg.hold_from && g_scene_frames < cfg.hold_to && g_scene_frames % 10 == 0)
         keybd_event((BYTE)cfg.hold_vk, 0, 0, 0); // autorepeat, like a held key
       else if (g_scene_frames == cfg.hold_to) { keybd_event((BYTE)cfg.hold_vk, 0, KEYEVENTF_KEYUP, 0); logf_("frame %d key %d up", g_scene_frames, cfg.hold_vk); }
+    }
+    if (cfg.weapon_slot >= 0 || cfg.mouse_to > 0) {
+      void *ped = ((FindPlayerPed_t)0x56E210)(-1);
+      if (ped) {
+        uint8_t *pp = (uint8_t *)ped;
+        if (cfg.weapon_slot >= 0 && g_scene_frames == 2) {
+          ((void(__thiscall *)(void *, int))0x5E61F0)(ped, cfg.weapon_slot); // CPed::SetCurrentWeapon(slot)
+          logf_("weapon slot %d selected (type %d)", cfg.weapon_slot, *(int *)(pp + 0x5A0 + 0x1C * cfg.weapon_slot));
+        }
+        if (cfg.mouse_to > 0) {
+          if (g_scene_frames == cfg.mouse_from) { mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0); logf_("frame %d LMB down", g_scene_frames); }
+          if (g_scene_frames == cfg.mouse_to) { mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0); logf_("frame %d LMB up", g_scene_frames); }
+        }
+        // CWeapon at ped+0x5A0+0x1C*slot: +0 type, +4 state, +8 ammo in clip, +0xC total ammo; slot byte ped+0x718
+        static int lst = -1, lclip = -1, ltot = -1;
+        int slot = *(int8_t *)(pp + 0x718);
+        uint8_t *w = pp + 0x5A0 + 0x1C * slot;
+        int st = *(int *)(w + 4), clip = *(int *)(w + 8), tot = *(int *)(w + 0xC);
+        if (st != lst || clip != lclip || tot != ltot)
+          logf_("gun frame %d t=%u slot %d type %d state %d clip %d total %d", g_scene_frames, *(volatile unsigned *)0xB7CB84,
+                slot, *(int *)w, st, clip, tot);
+        lst = st; lclip = clip; ltot = tot;
+      }
     }
     if (cfg.time_rate > 0) {
       int start = (cfg.hour >= 0 ? cfg.hour : 12) * 60 + (cfg.minute > 0 ? cfg.minute : 0);
